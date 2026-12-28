@@ -1937,7 +1937,11 @@ async def yahoo_get_transactions(
                 "Raw transactions response:\n%s",
                 json.dumps(data, indent=2, default=str)[:5000],
             )
-            page = _txn_parse_block(_txn_block(data))
+            block = _txn_block(data)
+            page = _txn_parse_block(block)
+            # Count what Yahoo sent, not what parsed: a skipped entry must not
+            # make a full page look like the last one.
+            received = sum(1 for k in block if k != "count")
             for txn in page:
                 if wanted is not None and txn["type"] not in wanted:
                     continue
@@ -1946,7 +1950,7 @@ async def yahoo_get_transactions(
                 if filter_team_key and not _txn_involves(txn, filter_team_key):
                     continue
                 transactions.append(txn)
-            if len(transactions) >= count or len(page) < page_size:
+            if len(transactions) >= count or received < page_size:
                 break
             start += page_size
         transactions = transactions[:count]

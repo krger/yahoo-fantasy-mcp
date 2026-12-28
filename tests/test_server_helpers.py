@@ -785,6 +785,18 @@ def test_transactions_type_filter_is_exact_and_pages_back(monkeypatch):
     assert all(";types=" not in u for u in urls)  # Yahoo's types filter unused
 
 
+def test_transactions_skipped_entry_does_not_end_paging(monkeypatch):
+    # An entry with no players section is skipped by the parser; the page it
+    # was on is still full, so later pages must still be read.
+    txns = [_txn(100 - i, "add", 3) for i in range(30)]
+    txns[3] = {"transaction": [{"type": "commish"}]}
+    txns[28] = _txn(72, "drop", 3)
+    res, urls = _run_transactions(
+        monkeypatch, txns, transaction_types=["drop"], count=1)
+    assert res["count"] == 1
+    assert len(urls) == 2
+
+
 def test_transactions_add_does_not_include_add_drop(monkeypatch):
     txns = [_txn(3, "add/drop", 1), _txn(2, "add", 1), _txn(1, "add/drop", 1)]
     res, _ = _run_transactions(monkeypatch, txns, transaction_types=["add"])
