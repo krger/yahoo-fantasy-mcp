@@ -199,7 +199,7 @@ def test_resolve_sort_digit_leading_stat_name_not_treated_as_id():
 
 
 def test_resolve_sort_aliases_collapse_to_same_id():
-    # K and SO are both strikeouts -> stat id 21.
+    # K and SO are both strikeouts -> stat id 21 (batters) with no context.
     assert server._resolve_sort("K") == ("21", True)
     assert server._resolve_sort("SO") == ("21", True)
 
@@ -222,14 +222,37 @@ def test_resolve_sort_league_label_fallback_is_sport_neutral():
     assert server._resolve_sort("Pass Yds") == ("PASS YDS", False)
 
 
-def test_resolve_sort_baseball_table_wins_over_league_fallback():
-    # The static baseball table takes precedence, so existing baseball aliases
-    # are unchanged even when a scoring config is passed (K -> 21, not the
-    # league's pitcher-K stat id).
+def test_resolve_sort_pitching_ids_match_yahoo():
+    # From Yahoo's game/mlb/stat_categories. The old ids were outs (33), hits
+    # allowed (34) and opponents' OBP (74).
+    assert server._resolve_sort("BS") == ("84", True)
+    assert server._resolve_sort("HLD") == ("48", True)
+    assert server._resolve_sort("K9") == ("57", True)
+
+
+@pytest.mark.parametrize("key", ["K", "so"])
+def test_resolve_sort_strikeouts_follow_position_then_league(key):
     import yahoo_parsers as parsers
     from tests import fixtures as fx
-    mlb = parsers.build_scoring_config(fx.SETTINGS_RAW)
-    assert server._resolve_sort("K", mlb) == ("21", True)
+    mlb = parsers.build_scoring_config(fx.SETTINGS_RAW)  # scores pitcher K only
+    assert server._resolve_sort(key, mlb, "SP") == ("42", True)
+    assert server._resolve_sort(key, mlb, "rp") == ("42", True)
+    assert server._resolve_sort(key, mlb, "OF") == ("21", True)
+    assert server._resolve_sort(key, mlb) == ("42", True)
+    # A league scoring both kinds is ambiguous: keep the batter default.
+    both = parsers.ScoringConfig(
+        {"21": "K", "42": "K"}, ["21", "42"], frozenset({"21"}))
+    assert server._resolve_sort(key, both) == ("21", True)
+
+
+def test_resolve_sort_scored_label_beats_baseball_alias():
+    # "W" is baseball stat 28; another sport's league means its own "W".
+    import yahoo_parsers as parsers
+    other = parsers.ScoringConfig({"19": "W"}, ["19"], frozenset())
+    assert server._resolve_sort("W", other) == ("19", True)
+    # An informational (unscored) label does not outrank the alias.
+    info = parsers.ScoringConfig({"19": "W"}, [], frozenset())
+    assert server._resolve_sort("W", info) == ("28", True)
 
 
 # --- player-key resolution -------------------------------------------------

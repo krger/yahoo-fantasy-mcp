@@ -436,28 +436,37 @@ def _format_player(player: dict) -> dict:
 #   start=N                  (pagination offset)
 
 # Stat-name -> Yahoo stat ID (baseball). Covers the categories this tool
-# advertises plus a few common extras. Batter K and pitcher K share the
-# abbreviation but different IDs; Yahoo disambiguates by the player's position
-# context. This table stays baseball-specific on purpose: other sports resolve
-# their own category labels via the league-derived ScoringConfig fallback in
-# _resolve_sort (so a football league's "Pass Yds"/"Rec TD" sort without a
-# hard-coded per-sport table), and a numeric stat ID always works for any sport.
+# advertises plus a few common extras. IDs are from Yahoo's own
+# game/mlb/stat_categories resource (checked 2026-12-28); don't guess them.
+# This table stays baseball-specific on purpose: other sports resolve their own
+# category labels via the league-derived ScoringConfig in _resolve_sort (so a
+# football league's "Pass Yds"/"Rec TD" sort without a hard-coded per-sport
+# table), and a numeric stat ID always works for any sport.
 _STAT_NAME_TO_ID = {
     # Hitting
     "R": "7", "H": "8", "2B": "10", "3B": "11", "HR": "12", "RBI": "13",
     "SB": "16", "BB": "18", "K": "21", "SO": "21",
     "AVG": "3", "OBP": "4", "SLG": "5", "OPS": "55", "TB": "23",
     # Pitching
-    "IP": "50", "W": "28", "L": "29", "SV": "32", "BS": "33", "HLD": "34",
-    "ERA": "26", "WHIP": "27", "K9": "74",
+    "IP": "50", "W": "28", "L": "29", "SV": "32", "BS": "84", "HLD": "48",
+    "ERA": "26", "WHIP": "27", "K9": "57",
 }
+
+# Strikeouts are the one alias with a separate batter and pitcher stat. Yahoo
+# does NOT pick between them from the position filter: sorting pitchers by the
+# batter ID (21) returns them in no useful order. _resolve_sort chooses.
+_STRIKEOUT_KEYS = {"K", "SO"}
+_PITCHER_STRIKEOUTS = "42"
+_PITCHER_POSITIONS = {"SP", "RP", "P"}
 
 # Sort keys Yahoo accepts verbatim (no translation needed).
 _NAMED_SORTS = {"AR", "OR", "NAME", "PTS", "O_AR"}
 
 
 def _resolve_sort(
-    sort_key: Optional[str], scoring: Optional[ScoringConfig] = None
+    sort_key: Optional[str],
+    scoring: Optional[ScoringConfig] = None,
+    position: Optional[str] = None,
 ) -> tuple[Optional[str], bool]:
     """Translate a user-provided sort key to a Yahoo-valid value.
 
@@ -466,11 +475,13 @@ def _resolve_sort(
     to include sort_type / sort_season in the request.
 
     Resolution order: verbatim named sorts (AR/OR/…), then a numeric stat ID,
-    then the baseball ``_STAT_NAME_TO_ID`` aliases, then — when a ``scoring``
-    config is supplied — the league's own category labels. That last,
-    sport-neutral fallback lets a football league sort by its stat labels
-    (e.g. ``"Pass Yds"``) without a hard-coded per-sport table, while leaving
-    baseball's resolution unchanged (its aliases match earlier).
+    then strikeouts by ``position`` (pitcher vs batter), then a category the
+    league scores under that label, then the baseball ``_STAT_NAME_TO_ID``
+    aliases, then any other label in the league's settings. The scored match
+    comes before the aliases so a shared abbreviation means what the league
+    means by it (a league scoring only pitcher ``K`` sorts by pitcher
+    strikeouts). A label scored twice (batter and pitcher ``K``) is ambiguous
+    and falls through to the alias.
     """
     if not sort_key:
         return None, False
@@ -479,6 +490,17 @@ def _resolve_sort(
         return key, False
     if key.isdigit():
         return key, True
+    if key in _STRIKEOUT_KEYS and position:
+        is_pitcher = position.strip().upper() in _PITCHER_POSITIONS
+        return (_PITCHER_STRIKEOUTS if is_pitcher else _STAT_NAME_TO_ID["K"]), True
+    if scoring is not None:
+        labels = _STRIKEOUT_KEYS if key in _STRIKEOUT_KEYS else {key}
+        scored = [
+            sid for sid in scoring.scored_stat_ids
+            if scoring.label(sid).upper() in labels
+        ]
+        if len(scored) == 1:
+            return scored[0], True
     if key in _STAT_NAME_TO_ID:
         return _STAT_NAME_TO_ID[key], True
     # Sport-neutral fallback: match the league's own category labels (from the
@@ -515,7 +537,7 @@ def _fetch_free_agents_raw(
     requested inline — taken-player listings add ``ownership`` to surface the
     owning fantasy team, which free agents/waivers lack.
     """
-    sort_value, is_stat_id = _resolve_sort(sort, scoring)
+    sort_value, is_stat_id = _resolve_sort(sort, scoring, position)
 
     # Yahoo's per-page cap is 25. Paginate if the caller asked for more.
     PAGE = 25
