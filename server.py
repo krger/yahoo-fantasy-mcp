@@ -533,7 +533,8 @@ def _fetch_free_agents_raw(
 
     Sort, status, and position are all applied server-side by Yahoo.
     Pagination is handled transparently so counts above Yahoo's 25-per-page
-    cap work as expected. ``out_fields`` controls the ``;out=`` sub-resources
+    cap work as expected. Any failed page raises ``YahooAPIError``, so an
+    outage is never reported as "no players". ``out_fields`` controls the ``;out=`` sub-resources
     requested inline — taken-player listings add ``ownership`` to surface the
     owning fantasy team, which free agents/waivers lack.
     """
@@ -587,7 +588,8 @@ def _fetch_free_agents_raw(
             logger.warning(
                 f"Players collection returned {resp.status_code}: {resp.text[:200]}"
             )
-            break
+            # Raise even after a good first page: a short list looks complete.
+            raise YahooAPIError(resp)
 
         data = resp.json()
         league_data = data.get("fantasy_content", {}).get("league", [])
@@ -782,6 +784,16 @@ def _get_player_ownership(sc: OAuth2, league_key: str, player_id) -> dict:
     except Exception as e:
         logger.warning(f"Failed to get ownership for player {player_id}: {e}")
         return {"ownership_error": str(e)}
+
+
+class YahooAPIError(RuntimeError):
+    """A non-200 Yahoo response, for callers to report instead of treating the
+    missing data as an empty result. Carries ``response`` so ``_handle_error``
+    can classify it by status."""
+
+    def __init__(self, resp):
+        super().__init__(f"Yahoo returned HTTP {resp.status_code}: {resp.text[:200]}")
+        self.response = resp
 
 
 def _http_status(e: Exception) -> Optional[int]:

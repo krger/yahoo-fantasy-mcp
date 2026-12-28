@@ -255,6 +255,40 @@ def test_resolve_sort_scored_label_beats_baseball_alias():
     assert server._resolve_sort("W", info) == ("28", True)
 
 
+# --- player-list errors ----------------------------------------------------
+
+class _FailingPlayersSession:
+    """Serves full 25-player pages until ``fail_at``, then HTTP 403."""
+
+    def __init__(self, fail_at):
+        self.fail_at = fail_at
+
+    def get(self, url):
+        start = int(url.split(";start=")[1].split(";")[0])
+        if start >= self.fail_at:
+            return type("_Resp", (), {"status_code": 403, "text": "nope"})()
+        block = {str(i): {"player": [[{"player_id": str(start + i)}]]}
+                 for i in range(25)}
+        block["count"] = 25
+        body = {"fantasy_content": {"league": [{}, {"players": block}]}}
+        return type("_Resp", (), {"status_code": 200, "json": lambda self: body})()
+
+
+@pytest.mark.parametrize("fail_at", [0, 25])  # first page, later page
+def test_player_list_reports_yahoo_error_not_an_empty_list(monkeypatch, fail_at):
+    import yahoo_parsers as parsers
+    sc = type("_SC", (), {"session": _FailingPlayersSession(fail_at)})()
+    lg = type("_LG", (), {"league_key": "470.l.1"})()
+    monkeypatch.setattr(server, "_get_oauth_session", lambda: sc)
+    monkeypatch.setattr(server, "_get_league", lambda sc, lid: lg)
+    monkeypatch.setattr(server, "_season_for", lambda sc, key: 2026)
+    monkeypatch.setattr(
+        server, "_get_scoring_config", lambda sc, lg: parsers.ScoringConfig.empty())
+    out = asyncio.run(server.yahoo_search_free_agents(
+        server.SearchFreeAgentsInput(count=50)))
+    assert out.startswith("Error: Access denied")
+
+
 # --- player-key resolution -------------------------------------------------
 
 
