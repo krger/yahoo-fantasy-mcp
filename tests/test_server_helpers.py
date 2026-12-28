@@ -118,7 +118,7 @@ def test_list_my_leagues_shows_league_joined_after_startup(monkeypatch):
     monkeypatch.setattr(server, "_get_oauth_session", lambda: None)
     server._get_league(None, "12345")  # warm the cache
     for _ in range(2):  # the second call is throttled and served from cache
-        out = _json.loads(asyncio.run(server.yahoo_list_my_leagues()))
+        out = _json.loads(server.yahoo_list_my_leagues())
         assert "88888" in [lg["league_id"] for lg in out["leagues"]]
     assert len(calls) == 2
 
@@ -295,8 +295,8 @@ def test_player_list_reports_yahoo_error_not_an_empty_list(monkeypatch, fail_at)
     monkeypatch.setattr(server, "_season_for", lambda sc, key: 2026)
     monkeypatch.setattr(
         server, "_get_scoring_config", lambda sc, lg: parsers.ScoringConfig.empty())
-    out = asyncio.run(server.yahoo_search_free_agents(
-        server.SearchFreeAgentsInput(count=50)))
+    out = server.yahoo_search_free_agents(
+        server.SearchFreeAgentsInput(count=50))
     assert out.startswith("Error: Access denied")
 
 
@@ -355,7 +355,7 @@ def test_player_lookup_separates_failure_from_no_match(monkeypatch, tool, model)
     monkeypatch.setattr(server, "_get_league", lambda sc, lid: _LookupLeague())
 
     def call(name):
-        return asyncio.run(getattr(server, tool)(getattr(server, model)(player_name=name)))
+        return getattr(server, tool)(getattr(server, model)(player_name=name))
 
     assert call("Down").startswith("Error: Access denied")
     assert "Nobody" in call("Nobody") and "Access denied" not in call("Nobody")
@@ -367,14 +367,72 @@ def test_players_batch_reports_why_a_lookup_failed(monkeypatch):
     monkeypatch.setattr(server, "_get_league", lambda sc, lid: _LookupLeague())
 
     def call(*names):
-        return _json.loads(asyncio.run(server.yahoo_get_players_batch(
-            server.GetPlayersBatchInput(player_names=list(names)))))
+        return _json.loads(server.yahoo_get_players_batch(
+            server.GetPlayersBatchInput(player_names=list(names))))
 
     out = call("Down", "Nobody")
     assert out["unresolved"] == ["Down", "Nobody"]
     assert list(out["lookup_errors"]) == ["Down"]
     assert "Access denied" in out["lookup_errors"]["Down"]
     assert "lookup_errors" not in call("Nobody")
+
+
+# --- worker-thread safety --------------------------------------------------
+
+def test_tools_are_sync_so_they_run_on_worker_threads():
+    # An `async def` handler would block the event loop on every Yahoo call.
+    async_tools = [t.name for t in server.mcp._tool_manager.list_tools() if t.is_async]
+    assert async_tools == []
+
+
+def test_oauth_session_setup_is_serialized(monkeypatch, tmp_path):
+    # Each session build rewrites oauth2.json; overlapping builds could read a
+    # partial file.
+    import dataclasses
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    creds = tmp_path / "oauth2.json"
+    creds.write_text("{}")
+    creds.chmod(0o600)
+    active, peak = [], []
+
+    class _SlowOAuth:
+        def __init__(self, *a, **kw):
+            active.append(1)
+            peak.append(len(active))
+            time.sleep(0.01)
+            active.pop()
+
+        def token_is_valid(self):
+            return True
+
+    monkeypatch.setattr(server, "cfg", dataclasses.replace(server.cfg, oauth_file=str(creds)))
+    monkeypatch.setattr(server, "OAuth2", _SlowOAuth)
+    with ThreadPoolExecutor(8) as pool:
+        list(pool.map(lambda _: server._get_oauth_session(), range(8)))
+    assert max(peak) == 1
+
+
+def test_objectpath_parsing_survives_concurrency(monkeypatch):
+    import sys
+    from concurrent.futures import ThreadPoolExecutor
+
+    import objectpath
+    monkeypatch.setattr(server._objectpath_interpreter, "EXPR_CACHE", {})
+    interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)  # force thread switches inside the parser
+    try:
+        def look_up(i):
+            return objectpath.Tree({f"k{i}": i}).execute(f"$.k{i}")
+        with ThreadPoolExecutor(8) as pool:
+            assert list(pool.map(look_up, range(300))) == list(range(300))
+    finally:
+        sys.setswitchinterval(interval)
+
+
+def test_yahoo_requests_use_the_short_timeout():
+    import rauth.session
+    assert rauth.session.OAUTH2_DEFAULT_TIMEOUT == server._YAHOO_TIMEOUT
 
 
 # --- player formatting (sport-neutral pro_team output) --------------------
@@ -459,9 +517,9 @@ def test_player_notes_emits_name_as_string(monkeypatch):
     monkeypatch.setattr(server, "_get_oauth_session", lambda: sc)
     monkeypatch.setattr(server, "_get_league", lambda sc, lid: None)
     monkeypatch.setattr(server, "_resolve_player_key", lambda lg, n: "470.p.30123")
-    out = _json.loads(asyncio.run(server.yahoo_get_player_notes(
+    out = _json.loads(server.yahoo_get_player_notes(
         server.GetPlayerNotesInput(player_name="Mahomes")
-    )))
+    ))
     assert out["player"]["name"] == "Patrick Mahomes"
     assert out["player"]["pro_team"] == "KC"
     assert out["status"] == "Q"
@@ -777,9 +835,9 @@ def _run_transactions(monkeypatch, txns, **kw):
     lg.teams = lambda: {f"{_LK}.t.{n}": {} for n in range(1, 11)}
     monkeypatch.setattr(server, "_get_oauth_session", lambda: sc)
     monkeypatch.setattr(server, "_get_league", lambda sc, lid: lg)
-    out = asyncio.run(server.yahoo_get_transactions(
+    out = server.yahoo_get_transactions(
         server.GetTransactionsInput(**kw)
-    ))
+    )
     return _json.loads(out), session.urls
 
 
@@ -976,7 +1034,7 @@ def _run_roster(monkeypatch, *, period_empty=False, **kw):
     monkeypatch.setattr(server, "_get_league", lambda sc, lid: lg)
     monkeypatch.setattr(server, "_get_scoring_config",
                         lambda sc, lg: build_scoring_config(fx.SETTINGS_RAW_POINTS))
-    out = asyncio.run(server.yahoo_get_roster(server.GetRosterInput(**kw)))
+    out = server.yahoo_get_roster(server.GetRosterInput(**kw))
     return _json.loads(out), session.urls
 
 
@@ -1063,7 +1121,7 @@ def _run_draft(monkeypatch, **kw):
     monkeypatch.setattr(server, "_resolved_league_id", lambda lg: "1529868")
     monkeypatch.setattr(server, "_get_scoring_config",
                         lambda sc, lg: build_scoring_config(fx.SETTINGS_RAW_POINTS))
-    out = asyncio.run(server.yahoo_get_draft_results(server.GetDraftResultsInput(**kw)))
+    out = server.yahoo_get_draft_results(server.GetDraftResultsInput(**kw))
     if out.startswith("Error:"):
         return out, session.urls
     return _json.loads(out), session.urls
@@ -1128,7 +1186,7 @@ def _run_schedule(monkeypatch, **kw):
     monkeypatch.setattr(server, "_resolved_league_id", lambda lg: "1529868")
     monkeypatch.setattr(server, "_get_scoring_config",
                         lambda sc, lg: build_scoring_config(fx.SETTINGS_RAW_POINTS))
-    out = asyncio.run(server.yahoo_get_team_schedule(server.GetTeamScheduleInput(**kw)))
+    out = server.yahoo_get_team_schedule(server.GetTeamScheduleInput(**kw))
     return (out if out.startswith("Error:") else _json.loads(out)), urls
 
 
@@ -1171,8 +1229,8 @@ def test_players_batch_is_league_scoped_and_surfaces_flags(monkeypatch):
     monkeypatch.setattr(server, "_get_oauth_session", lambda: sc)
     monkeypatch.setattr(server, "_get_league", lambda sc, lid: lg)
     monkeypatch.setattr(server, "_resolve_player_key", lambda lg, n: "470.p.30977")
-    out = _json.loads(asyncio.run(server.yahoo_get_players_batch(
-        server.GetPlayersBatchInput(player_names=["Josh Allen"]))))
+    out = _json.loads(server.yahoo_get_players_batch(
+        server.GetPlayersBatchInput(player_names=["Josh Allen"])))
     assert urls[0].startswith(
         f"https://fantasysports.yahooapis.com/fantasy/v2/league/{_LK}/players;")
     assert out["players"][0]["name"] == "Josh Allen"

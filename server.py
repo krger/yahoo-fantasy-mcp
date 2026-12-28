@@ -28,12 +28,15 @@ import logging
 import os
 import re
 import sys
+import threading
 import time
 from contextlib import asynccontextmanager
 from datetime import date, datetime
 from typing import Optional
 from urllib.parse import quote
 
+import objectpath.core.interpreter as _objectpath_interpreter
+import rauth.session
 import yahoo_fantasy_api as yfa
 from mcp.server import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
@@ -104,6 +107,37 @@ logger = logging.getLogger("yahoo_fantasy_mcp")
 # Yahoo API helpers
 # ---------------------------------------------------------------------------
 
+# Tool handlers are plain ``def`` functions, which the MCP server runs on worker
+# threads: their Yahoo calls block, and an ``async def`` handler would stall
+# every other request while one waits. State shared between threads is guarded
+# by the locks below.
+
+# yahoo_oauth rewrites oauth2.json every time it builds a session, so two at
+# once could read a half-written file or refresh the same token twice.
+_oauth_lock = threading.Lock()
+# Reentrant: _refresh_my_leagues calls _get_my_leagues while holding it.
+_my_leagues_lock = threading.RLock()
+
+# rauth (under yahoo_oauth) waits 300 s by default, for API calls and token
+# refreshes alike. A stalled Yahoo connection should fail much sooner.
+_YAHOO_TIMEOUT = 30.0  # seconds
+rauth.session.OAUTH2_DEFAULT_TIMEOUT = _YAHOO_TIMEOUT
+
+# objectpath (which yfa uses to read responses) keeps its parser position in
+# module globals, so concurrent parses corrupt each other. Parses are tiny and
+# cached per expression; serialize them.
+_objectpath_lock = threading.Lock()
+_objectpath_parse = _objectpath_interpreter.parse
+
+
+def _locked_objectpath_parse(*args, **kwargs):
+    with _objectpath_lock:
+        return _objectpath_parse(*args, **kwargs)
+
+
+_objectpath_interpreter.parse = _locked_objectpath_parse
+
+
 # Warn at most once per process about loose credential-file permissions, so
 # the check (run from the per-request _get_oauth_session) doesn't spam the log.
 _oauth_perms_checked = False
@@ -142,9 +176,10 @@ def _get_oauth_session() -> OAuth2:
             "Create oauth2.json with your consumer_key and consumer_secret."
         )
     _warn_if_oauth_file_loose()
-    sc = OAuth2(None, None, from_file=cfg.oauth_file)
-    if not sc.token_is_valid():
-        sc.refresh_access_token()
+    with _oauth_lock:
+        sc = OAuth2(None, None, from_file=cfg.oauth_file)
+        if not sc.token_is_valid():
+            sc.refresh_access_token()
     return sc
 
 
@@ -166,17 +201,18 @@ def _get_my_leagues(sc: OAuth2) -> list[dict]:
     failure is retried on the next call.
     """
     global _my_leagues
-    if _my_leagues is not None:
+    with _my_leagues_lock:
+        if _my_leagues is not None:
+            return _my_leagues
+        try:
+            gm = yfa.Game(sc, cfg.default_sport)
+            raw = gm.yhandler.get_leagues_raw(game_codes=list(cfg.sports))
+            parsed = _parse_my_leagues(raw)
+        except Exception as e:
+            logger.warning(f"Could not enumerate account leagues: {e}")
+            return []
+        _my_leagues = parsed
         return _my_leagues
-    try:
-        gm = yfa.Game(sc, cfg.default_sport)
-        raw = gm.yhandler.get_leagues_raw(game_codes=list(cfg.sports))
-        parsed = _parse_my_leagues(raw)
-    except Exception as e:
-        logger.warning(f"Could not enumerate account leagues: {e}")
-        return []
-    _my_leagues = parsed
-    return _my_leagues
 
 
 # A league the account joins after startup (next season's league once it
@@ -195,17 +231,18 @@ def _refresh_my_leagues(sc: OAuth2) -> list[dict]:
     Within the throttle interval this is just ``_get_my_leagues``.
     """
     global _my_leagues, _my_leagues_refreshed_at
-    now = time.monotonic()
-    if now - _my_leagues_refreshed_at < _MY_LEAGUES_REFRESH_INTERVAL:
-        return _get_my_leagues(sc)
-    _my_leagues_refreshed_at = now
-    previous = _my_leagues
-    _my_leagues = None
-    fresh = _get_my_leagues(sc)
-    if not fresh and previous:
-        _my_leagues = previous
-        return previous
-    return fresh
+    with _my_leagues_lock:
+        now = time.monotonic()
+        if now - _my_leagues_refreshed_at < _MY_LEAGUES_REFRESH_INTERVAL:
+            return _get_my_leagues(sc)
+        _my_leagues_refreshed_at = now
+        previous = _my_leagues
+        _my_leagues = None
+        fresh = _get_my_leagues(sc)
+        if not fresh and previous:
+            _my_leagues = previous
+            return previous
+        return fresh
 
 
 def _season_for(sc: OAuth2, league_key: str) -> Optional[int]:
@@ -923,7 +960,7 @@ def build_app():
         "openWorldHint": True,
     },
 )
-async def yahoo_get_roster(params: GetRosterInput = GetRosterInput()) -> str:
+def yahoo_get_roster(params: GetRosterInput = GetRosterInput()) -> str:
     """Get the roster for a team in the fantasy league.
 
     Returns each player's name, position, eligible positions, pro team,
@@ -1070,7 +1107,7 @@ async def yahoo_get_roster(params: GetRosterInput = GetRosterInput()) -> str:
         "openWorldHint": True,
     },
 )
-async def yahoo_get_standings(params: GetStandingsInput = GetStandingsInput()) -> str:
+def yahoo_get_standings(params: GetStandingsInput = GetStandingsInput()) -> str:
     """Get current league standings including win-loss records and rankings.
 
     Returns all teams ranked by their current standing, each with a numeric
@@ -1135,7 +1172,7 @@ async def yahoo_get_standings(params: GetStandingsInput = GetStandingsInput()) -
         "openWorldHint": True,
     },
 )
-async def yahoo_get_scoreboard(params: GetScoreboardInput = GetScoreboardInput()) -> str:
+def yahoo_get_scoreboard(params: GetScoreboardInput = GetScoreboardInput()) -> str:
     """Get the league scoreboard showing all matchups for a given week.
 
     Shows each head-to-head matchup with team names and scores/categories.
@@ -1178,7 +1215,7 @@ async def yahoo_get_scoreboard(params: GetScoreboardInput = GetScoreboardInput()
         "openWorldHint": True,
     },
 )
-async def yahoo_search_free_agents(
+def yahoo_search_free_agents(
     params: SearchFreeAgentsInput = SearchFreeAgentsInput(),
 ) -> str:
     """Search for available free agents in the league.
@@ -1264,7 +1301,7 @@ async def yahoo_search_free_agents(
         "openWorldHint": True,
     },
 )
-async def yahoo_get_waivers(params: GetWaiversInput = GetWaiversInput()) -> str:
+def yahoo_get_waivers(params: GetWaiversInput = GetWaiversInput()) -> str:
     """List the players currently on waivers.
 
     Waivers are players who have been dropped and are serving a waiver
@@ -1332,7 +1369,7 @@ async def yahoo_get_waivers(params: GetWaiversInput = GetWaiversInput()) -> str:
         "openWorldHint": True,
     },
 )
-async def yahoo_get_taken_players(
+def yahoo_get_taken_players(
     params: GetTakenPlayersInput = GetTakenPlayersInput(),
 ) -> str:
     """List every rostered (taken) player across the league, with owner team.
@@ -1404,7 +1441,7 @@ async def yahoo_get_taken_players(
         "openWorldHint": True,
     },
 )
-async def yahoo_get_player_stats(params: GetPlayerStatsInput) -> str:
+def yahoo_get_player_stats(params: GetPlayerStatsInput) -> str:
     """Search for a player by name and return their stats and details.
 
     Searches across all players (rostered and free agents) by name.
@@ -1494,7 +1531,7 @@ async def yahoo_get_player_stats(params: GetPlayerStatsInput) -> str:
         "openWorldHint": True,
     },
 )
-async def yahoo_get_player_ownership(params: GetPlayerOwnershipInput) -> str:
+def yahoo_get_player_ownership(params: GetPlayerOwnershipInput) -> str:
     """Look up which fantasy team owns a specific player.
 
     Searches for a player by name, then checks the Yahoo ownership API
@@ -1564,7 +1601,7 @@ async def yahoo_get_player_ownership(params: GetPlayerOwnershipInput) -> str:
         "openWorldHint": True,
     },
 )
-async def yahoo_get_league_settings(
+def yahoo_get_league_settings(
     params: GetLeagueSettingsInput = GetLeagueSettingsInput(),
 ) -> str:
     """Get the league's configuration, rules, and scoring settings.
@@ -1603,7 +1640,7 @@ async def yahoo_get_league_settings(
         "openWorldHint": True,
     },
 )
-async def yahoo_get_matchup(params: GetMatchupInput = GetMatchupInput()) -> str:
+def yahoo_get_matchup(params: GetMatchupInput = GetMatchupInput()) -> str:
     """Get detailed head-to-head matchup information for a specific team.
 
     Shows the matchup opponent, category-by-category breakdown,
@@ -1858,7 +1895,7 @@ _TXN_MAX_PAGES = 20
         "openWorldHint": True,
     },
 )
-async def yahoo_get_transactions(
+def yahoo_get_transactions(
     params: GetTransactionsInput = GetTransactionsInput(),
 ) -> str:
     """Get recent transaction history for the league.
@@ -1981,7 +2018,7 @@ async def yahoo_get_transactions(
         "openWorldHint": True,
     },
 )
-async def yahoo_get_team_schedule(
+def yahoo_get_team_schedule(
     params: GetTeamScheduleInput = GetTeamScheduleInput(),
 ) -> str:
     """Get a team's whole season of head-to-head matchups in one call.
@@ -2051,7 +2088,7 @@ async def yahoo_get_team_schedule(
         "openWorldHint": True,
     },
 )
-async def yahoo_get_draft_results(
+def yahoo_get_draft_results(
     params: GetDraftResultsInput = GetDraftResultsInput(),
 ) -> str:
     """Get the league's draft: every pick in order, with Yahoo's draft analysis.
@@ -2165,7 +2202,7 @@ def _team_manager_name(tinfo: dict) -> str:
         "openWorldHint": True,
     },
 )
-async def yahoo_list_teams(params: ListTeamsInput = ListTeamsInput()) -> str:
+def yahoo_list_teams(params: ListTeamsInput = ListTeamsInput()) -> str:
     """List all teams in the league with their names, keys, and managers.
 
     Useful for finding team numbers to use with other tools like
@@ -2230,7 +2267,7 @@ async def yahoo_list_teams(params: ListTeamsInput = ListTeamsInput()) -> str:
         "openWorldHint": True,
     },
 )
-async def yahoo_list_my_leagues() -> str:
+def yahoo_list_my_leagues() -> str:
     """List the Yahoo leagues the authenticated account belongs to.
 
     Use this to discover the ``league_id`` values accepted by the other tools'
@@ -2308,7 +2345,7 @@ def _resolve_player_key(lg: "yfa.League", name_or_key: str) -> Optional[str]:
         "openWorldHint": True,
     },
 )
-async def yahoo_get_players_batch(params: GetPlayersBatchInput) -> str:
+def yahoo_get_players_batch(params: GetPlayersBatchInput) -> str:
     """Fetch stats and details for multiple players in a single Yahoo API call.
 
     Resolves each input name to a player_key, then issues ONE request using
@@ -2446,7 +2483,7 @@ async def yahoo_get_players_batch(params: GetPlayersBatchInput) -> str:
         "openWorldHint": True,
     },
 )
-async def yahoo_get_player_notes(params: GetPlayerNotesInput) -> str:
+def yahoo_get_player_notes(params: GetPlayerNotesInput) -> str:
     """Fetch a single player's injury status.
 
     Reads the status / status_full / injury_note fields of Yahoo's base
