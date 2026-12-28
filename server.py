@@ -192,11 +192,12 @@ def _refresh_my_leagues(sc: OAuth2) -> list[dict]:
 
     Keeps the previous list if the fresh fetch fails, so a transient
     discovery error can't flip validation into its permissive fallback.
+    Within the throttle interval this is just ``_get_my_leagues``.
     """
     global _my_leagues, _my_leagues_refreshed_at
     now = time.monotonic()
     if now - _my_leagues_refreshed_at < _MY_LEAGUES_REFRESH_INTERVAL:
-        return _my_leagues or []
+        return _get_my_leagues(sc)
     _my_leagues_refreshed_at = now
     previous = _my_leagues
     _my_leagues = None
@@ -2242,7 +2243,9 @@ async def yahoo_list_my_leagues() -> str:
     """
     try:
         sc = _get_oauth_session()
-        leagues = _get_my_leagues(sc)
+        # Refresh rather than read the cache: this is the discovery tool, so a
+        # league joined since startup has to show up here.
+        leagues = _refresh_my_leagues(sc)
         out = [
             {
                 "league_id": lg["league_id"],

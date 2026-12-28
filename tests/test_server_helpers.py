@@ -112,6 +112,17 @@ def test_get_league_refreshes_discovery_for_league_joined_after_startup(monkeypa
     assert len(calls) == 2
 
 
+def test_list_my_leagues_shows_league_joined_after_startup(monkeypatch):
+    import json as _json
+    calls = _discovery_sequence(monkeypatch, _MINE, _MINE + [_NEW_LEAGUE])
+    monkeypatch.setattr(server, "_get_oauth_session", lambda: None)
+    server._get_league(None, "12345")  # warm the cache
+    for _ in range(2):  # the second call is throttled and served from cache
+        out = _json.loads(asyncio.run(server.yahoo_list_my_leagues()))
+        assert "88888" in [lg["league_id"] for lg in out["leagues"]]
+    assert len(calls) == 2
+
+
 def test_get_league_refresh_is_throttled(monkeypatch):
     calls = _discovery_sequence(monkeypatch, _MINE)
     for _ in range(3):
