@@ -1422,12 +1422,9 @@ async def yahoo_get_player_stats(params: GetPlayerStatsInput) -> str:
         sc = _get_oauth_session()
         lg = _get_league(sc, params.league_id)
 
-        # yahoo_fantasy_api's player search
-        try:
-            results = lg.player_details(params.player_name)
-        except Exception:
-            # Fallback: try searching free agents
-            results = None
+        # yahoo_fantasy_api's player search. No match is an empty list; an
+        # exception is a real failure, so let it reach _handle_error.
+        results = lg.player_details(params.player_name)
 
         if not results:
             return json.dumps({
@@ -1515,11 +1512,9 @@ async def yahoo_get_player_ownership(params: GetPlayerOwnershipInput) -> str:
         sc = _get_oauth_session()
         lg = _get_league(sc, params.league_id)
 
-        # Find the player first
-        try:
-            results = lg.player_details(params.player_name)
-        except Exception:
-            results = None
+        # Find the player first. No match is an empty list; an
+        # exception is a real failure, so let it reach _handle_error.
+        results = lg.player_details(params.player_name)
 
         if not results:
             return json.dumps({
@@ -2274,13 +2269,13 @@ _PLAYER_KEY_RE = re.compile(r"^(?:\d+|[a-z]+)\.p\.\d+$")
 
 
 def _resolve_player_key(lg: "yfa.League", name_or_key: str) -> Optional[str]:
-    """Resolve a name to a Yahoo player_key. Pass-through if already a key."""
+    """Resolve a name to a Yahoo player_key. Pass-through if already a key.
+
+    Returns ``None`` when no player matches; a failed lookup raises.
+    """
     if _PLAYER_KEY_RE.match(name_or_key.strip().lower()):
         return name_or_key.strip().lower()
-    try:
-        details = lg.player_details(name_or_key)
-    except Exception:
-        return None
+    details = lg.player_details(name_or_key)
     if isinstance(details, dict):
         details = [details]
     if not isinstance(details, list) or not details:
@@ -2312,7 +2307,9 @@ async def yahoo_get_players_batch(params: GetPlayersBatchInput) -> str:
     Resolves each input name to a player_key, then issues ONE request using
     ;player_keys=key1,key2,... — far cheaper than calling yahoo_get_player_stats
     in a loop. Partial failures are tolerated: unresolved names are returned
-    in the 'unresolved' list and do not abort the batch.
+    in the 'unresolved' list and do not abort the batch. If a name is
+    unresolved because the lookup itself failed (rather than no match),
+    'lookup_errors' maps that name to the error; the key is absent otherwise.
 
     Args:
         params (GetPlayersBatchInput): Validated input containing:
@@ -2330,22 +2327,25 @@ async def yahoo_get_players_batch(params: GetPlayersBatchInput) -> str:
         resolved: list = []
         unresolved: list = []
         name_by_key: dict = {}
+        lookup_errors: dict = {}
         for name in params.player_names:
             # Per-name guard: Yahoo occasionally returns empty/non-JSON
             # bodies for individual name lookups, which can raise
             # JSONDecodeError from inside yfa's parser. Catch per-name so
             # one bad response cannot abort the whole batch — push failures
-            # into `unresolved` instead. Same class of bug as the
+            # into `unresolved` (with the reason) instead. Same class of bug as the
             # transactions handler fix (inconsistent Yahoo response types).
             key = None
             try:
                 key = _resolve_player_key(lg, name)
             except (json.JSONDecodeError, ValueError, TypeError, KeyError) as e:
+                lookup_errors[name] = _handle_error(e)
                 logger.warning(
                     f"Resolve failed for '{name}' (bad/empty Yahoo response): "
                     f"{type(e).__name__}: {e}"
                 )
             except Exception as e:
+                lookup_errors[name] = _handle_error(e)
                 logger.warning(
                     f"Unexpected resolve error for '{name}': "
                     f"{type(e).__name__}: {e}"
@@ -2421,6 +2421,7 @@ async def yahoo_get_players_batch(params: GetPlayersBatchInput) -> str:
             "requested": len(params.player_names),
             "resolved": len(resolved),
             "unresolved": unresolved,
+            **({"lookup_errors": lookup_errors} if lookup_errors else {}),
             "players": players_out,
         }, indent=2, default=str)
 

@@ -322,6 +322,50 @@ def test_resolve_player_key_searches_names():
     assert server._resolve_player_key(_Lg(), "470.p.notanid") is None
 
 
+class _LookupLeague:
+    """Name search that fails for "Down", as yfa does on a Yahoo 403 (a
+    RuntimeError of the body), and matches nothing for any other name."""
+
+    league_key = "470.l.1"
+
+    def player_details(self, name):
+        if name == "Down":
+            raise RuntimeError(b"This application is not authorized")
+        return []
+
+
+@pytest.mark.parametrize("tool, model", [
+    ("yahoo_get_player_stats", "GetPlayerStatsInput"),
+    ("yahoo_get_player_ownership", "GetPlayerOwnershipInput"),
+    ("yahoo_get_player_notes", "GetPlayerNotesInput"),
+])
+def test_player_lookup_separates_failure_from_no_match(monkeypatch, tool, model):
+    monkeypatch.setattr(server, "_get_oauth_session", lambda: None)
+    monkeypatch.setattr(server, "_get_league", lambda sc, lid: _LookupLeague())
+
+    def call(name):
+        return asyncio.run(getattr(server, tool)(getattr(server, model)(player_name=name)))
+
+    assert call("Down").startswith("Error: Access denied")
+    assert "Nobody" in call("Nobody") and "Access denied" not in call("Nobody")
+
+
+def test_players_batch_reports_why_a_lookup_failed(monkeypatch):
+    import json as _json
+    monkeypatch.setattr(server, "_get_oauth_session", lambda: None)
+    monkeypatch.setattr(server, "_get_league", lambda sc, lid: _LookupLeague())
+
+    def call(*names):
+        return _json.loads(asyncio.run(server.yahoo_get_players_batch(
+            server.GetPlayersBatchInput(player_names=list(names)))))
+
+    out = call("Down", "Nobody")
+    assert out["unresolved"] == ["Down", "Nobody"]
+    assert list(out["lookup_errors"]) == ["Down"]
+    assert "Access denied" in out["lookup_errors"]["Down"]
+    assert "lookup_errors" not in call("Nobody")
+
+
 # --- player formatting (sport-neutral pro_team output) --------------------
 
 def test_format_player_emits_pro_team_not_sport_specific_key():
